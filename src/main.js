@@ -4,6 +4,11 @@ const FLYER_PROXY_STORAGE = 'shopping-memo-flyer-proxy';
 const FLYER_PROXY_SECRET_STORAGE = 'shopping-memo-flyer-proxy-secret';
 const TAB_STORAGE_KEY = 'shopping-memo-active-tab';
 const UNSET_STORE_LABEL = '未設定';
+/**
+ * チラシ機能（解析・献立）は 2026-11-29 から一時的に止めている。コードは残し、
+ * true に戻すとタブごと復活する。
+ */
+const FLYER_ENABLED = false;
 const DEFAULT_FLYER_PROXY_URL = 'https://shopping-memo-flyer-proxy.momonga3594.workers.dev';
 
 /** Built-in store flyer pages (resolved by the flyer proxy). */
@@ -31,6 +36,20 @@ const GEMINI_MODELS = [
   'gemini-3.6-flash',
   'gemini-3.5-flash-lite',
 ];
+
+/**
+ * 「AIで整理」専用の順番。短い文から品名を拾うだけなので、いちばん軽くて速い
+ * 3.5 Flash-Lite（thinking minimal）を先に呼ぶ。2026-11-29 に aistudio.google.com/docs
+ * の models / thinking で 3 つとも無料枠・minimal の可否を確認。
+ */
+const GEMINI_ORGANIZE_MODELS = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.6-flash',
+  'gemini-3.8-flash',
+];
+
+/** One Gemini call gives up after this long, so the button never spins forever. */
+const GEMINI_TIMEOUT_MS = 25000;
 
 /** Models whose thinking_level supports 'minimal' (gemini-3.8-flash: low/medium/high only). */
 const GEMINI_MINIMAL_THINKING = new Set(['gemini-3.6-flash', 'gemini-3.5-flash-lite']);
@@ -115,6 +134,7 @@ let undoSnapshot = null;
 let undoTimer = 0;
 
 function loadActiveTab() {
+  if (!FLYER_ENABLED) return 'memo';
   try {
     const v = localStorage.getItem(TAB_STORAGE_KEY);
     return v === 'flyer' ? 'flyer' : 'memo';
@@ -136,6 +156,7 @@ function saveActiveTab(tab) {
  */
 function setActiveTab(tab) {
   if (tab !== 'memo' && tab !== 'flyer') tab = 'memo';
+  if (!FLYER_ENABLED) tab = 'memo';
   activeTab = tab;
   saveActiveTab(tab);
   els.app.dataset.tab = tab;
@@ -791,8 +812,12 @@ function extractJsonArray(text) {
   }
   const match = cleaned.match(/\[[\s\S]*\]/);
   if (match) {
-    const parsed = JSON.parse(match[0]);
-    if (Array.isArray(parsed)) return parsed;
+    try {
+      const parsed = JSON.parse(match[0]);
+      if (Array.isArray(parsed)) return parsed;
+    } catch {
+      /* broken JSON → friendly 'parse' error below, not the engine's English message */
+    }
   }
   throw new Error('parse');
 }
@@ -827,7 +852,7 @@ async function callGemini(apiKey, model, userText) {
     model,
   )}:generateContent`;
 
-  const res = await fetch(url, {
+  const res = await geminiFetch(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -882,39 +907,52 @@ async function callGemini(apiKey, model, userText) {
 }
 
 async function callGeminiWithFallback(apiKey, userText) {
+  const models = GEMINI_ORGANIZE_MODELS;
   let lastError = null;
-  for (let i = 0; i < GEMINI_MODELS.length; i++) {
-    const model = GEMINI_MODELS[i];
+  for (let i = 0; i < models.length; i++) {
+    const model = models[i];
     try {
       return await callGemini(apiKey, model, userText);
     } catch (err) {
+      err.model = err.model || model;
       lastError = err;
-      const retry =
-        err.code === 'model_not_found' ||
-        err.status === 404 ||
-        (typeof err.body === 'string' &&
-          /not found|NOT_FOUND|unsupported/i.test(err.body));
-      if (retry && i < GEMINI_MODELS.length - 1) {
-        continue;
-      }
-      // Some models may reject thinkingConfig — retry once without it
-      if (
-        typeof err.body === 'string' &&
-        /thinking/i.test(err.body) &&
-        !err._retriedNoThinking
-      ) {
+      // thinkingConfig rejected → same model without it, before moving to the next model
+      // (a rejection message may contain "unsupported", which also matches the model check).
+      if (isThinkingConfigRejection(err)) {
         try {
           return await callGeminiPlain(apiKey, model, userText);
         } catch (err2) {
+          err2.model = err2.model || model;
           lastError = err2;
-          if (i < GEMINI_MODELS.length - 1) continue;
+          if (canFallbackGeminiModel(err2) && i < models.length - 1) continue;
           throw err2;
         }
       }
+      if (canFallbackGeminiModel(err) && i < models.length - 1) continue;
       throw err;
     }
   }
   throw lastError || new Error('Gemini呼び出しに失敗しました。');
+}
+
+/** fetch() to Gemini that gives up after GEMINI_TIMEOUT_MS with a Japanese message. */
+async function geminiFetch(url, options) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), GEMINI_TIMEOUT_MS);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } catch (err) {
+    if (err?.name === 'AbortError') {
+      const e = new Error(
+        `AIの応答が ${GEMINI_TIMEOUT_MS / 1000} 秒以内に返りませんでした。電波の良い場所でもう一度試してください。`,
+      );
+      e.code = 'timeout';
+      throw e;
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** Same as callGemini but without thinkingConfig (older flash models). */
@@ -923,7 +961,7 @@ async function callGeminiPlain(apiKey, model, userText) {
     model,
   )}:generateContent`;
 
-  const res = await fetch(url, {
+  const res = await geminiFetch(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -948,7 +986,12 @@ async function callGeminiPlain(apiKey, model, userText) {
     throw err;
   }
 
-  const data = JSON.parse(bodyText);
+  let data;
+  try {
+    data = JSON.parse(bodyText);
+  } catch {
+    throw new Error('parse');
+  }
   const textOut =
     data?.candidates?.[0]?.content?.parts
       ?.map((p) => p.text || '')
@@ -961,7 +1004,36 @@ async function callGeminiPlain(apiKey, model, userText) {
   return extractJsonArray(textOut);
 }
 
+/**
+ * Short technical detail for the user to report, e.g. "gemini-3.8-flash / HTTP 400: ...".
+ * Google's message is included (it never contains the API key).
+ */
+function geminiErrorDetail(err) {
+  if (!err) return '';
+  const parts = [];
+  if (err.model) parts.push(err.model);
+  if (typeof err.status === 'number') parts.push(`HTTP ${err.status}`);
+  let google = '';
+  if (typeof err.body === 'string') {
+    try {
+      google = JSON.parse(err.body)?.error?.message || '';
+    } catch {
+      google = err.body;
+    }
+  }
+  google = String(google).replace(/\s+/g, ' ').trim().slice(0, 120);
+  const head = parts.join(' / ');
+  if (!head && !google) return '';
+  return `（詳細: ${[head, google].filter(Boolean).join(': ')}）`;
+}
+
 function friendlyAiError(err) {
+  const base = friendlyAiErrorBase(err);
+  const detail = geminiErrorDetail(err);
+  return detail ? `${base}${detail}` : base;
+}
+
+function friendlyAiErrorBase(err) {
   if (!err) return 'AI整理に失敗しました。';
   if (err.message && !err.message.startsWith('HTTP') && err.message !== 'parse') {
     if (err.message === 'model_not_found') {
@@ -998,9 +1070,16 @@ async function organizeWithAi() {
   els.aiBtn.disabled = true;
   els.aiBtn.classList.add('busy');
   setStatus('AIが整理しています…');
+  // Show elapsed seconds so a slow reply does not look like a frozen button.
+  const startedAt = Date.now();
+  const ticker = setInterval(() => {
+    const sec = Math.floor((Date.now() - startedAt) / 1000);
+    if (aiBusy) setStatus(`AIが整理しています…（${sec}秒）`);
+  }, 1000);
 
   try {
     const extracted = await callGeminiWithFallback(apiKey, text);
+    const tookSec = ((Date.now() - startedAt) / 1000).toFixed(1);
     // If composer has a store set and AI omitted store, apply as fallback
     const fallbackStore = normalizeStore(els.store.value);
     if (fallbackStore) {
@@ -1017,11 +1096,12 @@ async function organizeWithAi() {
     } else {
       els.input.value = '';
       els.qty.value = '';
-      setStatus(`${count} 件をリストに追加しました`);
+      setStatus(`${count} 件をリストに追加しました（${tookSec}秒）`);
     }
   } catch (err) {
     setStatus(friendlyAiError(err), true);
   } finally {
+    clearInterval(ticker);
     aiBusy = false;
     els.aiBtn.disabled = false;
     els.aiBtn.classList.remove('busy');
@@ -1161,6 +1241,7 @@ function clearFlyerPagePicker() {
     }
   }
   els.flyerPageList.innerHTML = '';
+  thumbQueue.length = 0; // drop thumbnails not started yet
   if (els.flyerPagePicker) els.flyerPagePicker.hidden = true;
 }
 
@@ -1205,7 +1286,7 @@ async function callGeminiVision(apiKey, model, image, withThinking = true) {
     generationConfig.thinkingConfig = { thinkingLevel: thinkingLevelFor(model, 'vision') };
   }
 
-  const res = await fetch(url, {
+  const res = await geminiFetch(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -1271,27 +1352,16 @@ async function callGeminiVisionWithFallback(apiKey, image) {
       return await callGeminiVision(apiKey, model, image, true);
     } catch (err) {
       lastError = err;
-      const retry =
-        err.code === 'model_not_found' ||
-        err.status === 404 ||
-        (typeof err.body === 'string' &&
-          /not found|NOT_FOUND|unsupported/i.test(err.body));
-      if (retry && i < GEMINI_MODELS.length - 1) {
-        continue;
-      }
-      if (
-        typeof err.body === 'string' &&
-        /thinking/i.test(err.body) &&
-        !err._retriedNoThinking
-      ) {
+      if (isThinkingConfigRejection(err)) {
         try {
           return await callGeminiVision(apiKey, model, image, false);
         } catch (err2) {
           lastError = err2;
-          if (i < GEMINI_MODELS.length - 1) continue;
+          if (canFallbackGeminiModel(err2) && i < GEMINI_MODELS.length - 1) continue;
           throw err2;
         }
       }
+      if (canFallbackGeminiModel(err) && i < GEMINI_MODELS.length - 1) continue;
       throw err;
     }
   }
@@ -1767,7 +1837,8 @@ async function resolveFlyerViewerViaProxy(viewerUrl) {
  * @param {string} imageUrl
  */
 async function analyzeFlyerImageFromUrl(imageUrl) {
-  clearFlyerPagePicker();
+  // Keep the page list so another page can be analyzed without resolving the store again.
+  markSelectedFlyerPage(imageUrl);
   const viaProxy = Boolean(getFlyerProxyUrl());
   setFlyerBusy(true);
   setFlyerStatus(
@@ -1818,6 +1889,7 @@ function renderFlyerPagePicker(images, title) {
     labelEl.textContent = label;
     btn.appendChild(labelEl);
 
+    btn.dataset.imageUrl = img.url;
     btn.addEventListener('click', () => {
       if (flyerBusy) return;
       analyzeFlyerImageFromUrl(img.url);
@@ -1825,10 +1897,11 @@ function renderFlyerPagePicker(images, title) {
 
     els.flyerPageList.appendChild(btn);
 
-    // Optional thumb via proxy (supports secret header)
-    const thumbSrc = img.thumbUrl || img.url;
+    // Optional thumb via proxy (supports secret header). Only when the source has a real
+    // thumbnail: some stores (原信) give the full-size image (~1.7MB) as thumbUrl.
+    const thumbSrc = img.thumbUrl && img.thumbUrl !== img.url ? img.thumbUrl : '';
     if (thumbSrc && getFlyerProxyUrl()) {
-      fetchFlyerImageBlob(thumbSrc)
+      queueThumbFetch(() => (btn.isConnected ? fetchFlyerImageBlob(thumbSrc) : Promise.reject()))
         .then((blob) => {
           if (!btn.isConnected) return;
           const objectUrl = URL.createObjectURL(blob);
@@ -1844,6 +1917,42 @@ function renderFlyerPagePicker(images, title) {
         });
     }
   });
+}
+
+/** Thumbnails load at most 4 at a time so a tapped page's full image is not starved. */
+const THUMB_CONCURRENCY = 4;
+let thumbActive = 0;
+/** @type {{ task: () => Promise<Blob>, resolve: (b: Blob) => void, reject: (e: unknown) => void }[]} */
+const thumbQueue = [];
+
+function queueThumbFetch(task) {
+  return new Promise((resolve, reject) => {
+    thumbQueue.push({ task, resolve, reject });
+    pumpThumbQueue();
+  });
+}
+
+function pumpThumbQueue() {
+  while (thumbActive < THUMB_CONCURRENCY && thumbQueue.length) {
+    const { task, resolve, reject } = thumbQueue.shift();
+    thumbActive += 1;
+    task()
+      .then(resolve, reject)
+      .finally(() => {
+        thumbActive -= 1;
+        pumpThumbQueue();
+      });
+  }
+}
+
+/** Highlight the page being analyzed in the page list. */
+function markSelectedFlyerPage(imageUrl) {
+  if (!els.flyerPageList) return;
+  for (const btn of els.flyerPageList.querySelectorAll('.flyer-page-btn')) {
+    const selected = btn.dataset.imageUrl === imageUrl;
+    btn.classList.toggle('selected', selected);
+    btn.setAttribute('aria-current', selected ? 'true' : 'false');
+  }
 }
 
 /**
@@ -1978,8 +2087,12 @@ function extractJsonObject(text) {
   }
   const match = cleaned.match(/\{[\s\S]*\}/);
   if (match) {
-    const parsed = JSON.parse(match[0]);
-    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    try {
+      const parsed = JSON.parse(match[0]);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    } catch {
+      /* fall through to the friendly 'parse' error */
+    }
   }
   throw new Error('parse');
 }
@@ -2006,7 +2119,7 @@ async function callGeminiGenerate(apiKey, model, promptText, withThinking) {
     generationConfig.thinkingConfig = { thinkingLevel: thinkingLevelFor(model, 'text') };
   }
 
-  const res = await fetch(url, {
+  const res = await geminiFetch(url, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -2197,14 +2310,13 @@ function resolveExtraStore(extra, day) {
 }
 
 function friendlyMealError(err) {
-  const msg = friendlyAiError(err);
-  if (
-    msg === 'AI整理に失敗しました。' ||
-    msg === 'AI整理に失敗しました。しばらくしてから再試行してください。'
-  ) {
-    return '献立の作成に失敗しました。しばらくしてから再試行してください。';
-  }
-  return msg;
+  const base = friendlyAiErrorBase(err);
+  const msg =
+    base === 'AI整理に失敗しました。' ||
+    base === 'AI整理に失敗しました。しばらくしてから再試行してください。'
+      ? '献立の作成に失敗しました。しばらくしてから再試行してください。'
+      : base;
+  return `${msg}${geminiErrorDetail(err)}`;
 }
 
 function renderMealPlan(days) {
@@ -2638,5 +2750,19 @@ function initVoice() {
 }
 
 initVoice();
+if (!FLYER_ENABLED) {
+  // Memo only: hide the tab bar; the composer then sits on the bottom edge.
+  els.app.classList.add('no-tabs');
+  document.querySelector('.tab-bar').hidden = true;
+}
 setActiveTab(activeTab);
 render();
+
+// Offline start (production build only; dev server stays uncached).
+if (import.meta.env.PROD && 'serviceWorker' in navigator) {
+  window.addEventListener('load', () => {
+    navigator.serviceWorker.register(`${import.meta.env.BASE_URL}sw.js`).catch(() => {
+      /* app works without it */
+    });
+  });
+}

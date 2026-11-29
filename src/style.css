@@ -377,6 +377,15 @@ body {
   z-index: 20;
 }
 
+/* No tab bar (flyer feature off): keep clear of the home indicator. */
+.app.no-tabs .composer {
+  padding-bottom: calc(12px + var(--safe-bottom));
+}
+
+.tab-bar[hidden] {
+  display: none;
+}
+
 .voice-status {
   min-height: 1.25em;
   margin: 0 0 6px;
@@ -1108,6 +1117,11 @@ body {
 
 .flyer-page-btn:active {
   background: #e8eee9;
+}
+
+.flyer-page-btn.selected {
+  border-color: var(--primary);
+  background: #e8f3ec;
 }
 
 .flyer-page-btn:disabled {

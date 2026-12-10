@@ -118,6 +118,8 @@ const els = {
 let items = loadItems();
 let recognition = null;
 let listening = false;
+/** Text already in the box when the mic was started; speech is appended to it. */
+let voiceBaseText = '';
 let aiBusy = false;
 let flyerBusy = false;
 let mealBusy = false;
@@ -516,9 +518,18 @@ function beginStoreEdit(li, item) {
   });
 }
 
+/** An unchecked item with the same name (case-insensitive) and store is already listed. */
+function hasOpenItem(name, store) {
+  const key = String(name || '').trim().toLowerCase();
+  const s = normalizeStore(store);
+  return items.some((i) => !i.done && i.name.toLowerCase() === key && (i.store || '') === s);
+}
+
+/** @returns {boolean} true when added, false when blank or already listed */
 function addItem(name, qty = '', store = '') {
   const trimmed = name.trim();
-  if (!trimmed) return;
+  if (!trimmed) return false;
+  if (hasOpenItem(trimmed, store)) return false;
   items.unshift({
     id: uid(),
     name: trimmed,
@@ -528,6 +539,7 @@ function addItem(name, qty = '', store = '') {
   });
   saveItems();
   render();
+  return true;
 }
 
 function addItemsFromAi(extracted) {
@@ -686,14 +698,29 @@ function splitItemNames(text) {
 
 els.form.addEventListener('submit', (e) => {
   e.preventDefault();
-  const names = splitItemNames(els.input.value);
+  // The same name twice in one entry (「卵、卵」) counts once.
+  const names = [...new Map(splitItemNames(els.input.value).map((n) => [n.toLowerCase(), n])).values()];
   if (names.length === 0) return;
-  if (names.length === 1) {
-    addItem(names[0], els.qty.value, els.store.value);
+  // Quantity is ambiguous for several items, so it is only used for a single item.
+  const qty = names.length === 1 ? els.qty.value : '';
+  const skipped = [];
+  let added = 0;
+  for (const name of [...names].reverse()) {
+    if (addItem(name, qty, els.store.value)) added += 1;
+    else if (!skipped.includes(name)) skipped.unshift(name);
+  }
+  if (skipped.length) {
+    const list = skipped.map((n) => `「${n}」`).join('');
+    setStatus(
+      added
+        ? `${added} 件追加しました（${list}はもうリストにあります）`
+        : `${list}はもうリストにあります`,
+      !added,
+    );
+  } else if (names.length > 1) {
+    setStatus(`${added} 件追加しました`);
   } else {
-    // Quantity is ambiguous for several items, so it is only used for a single item.
-    for (const name of [...names].reverse()) addItem(name, '', els.store.value);
-    setStatus(`${names.length} 件追加しました`);
+    setStatus('');
   }
   els.input.value = '';
   els.qty.value = '';
@@ -2688,11 +2715,15 @@ function initVoice() {
   };
 
   recognition.onresult = (event) => {
+    // Whole utterance so far (interim results replace each other), appended to
+    // whatever was already typed before the mic was started.
     let transcript = '';
-    for (let i = event.resultIndex; i < event.results.length; i++) {
+    for (let i = 0; i < event.results.length; i++) {
       transcript += event.results[i][0].transcript;
     }
-    els.input.value = transcript.trim();
+    transcript = transcript.trim();
+    const sep = voiceBaseText && !/[、,，\n]$/.test(voiceBaseText) ? '、' : '';
+    els.input.value = transcript ? `${voiceBaseText}${sep}${transcript}` : voiceBaseText;
     updateComposer();
     if (event.results[event.results.length - 1].isFinal) {
       setStatus(
@@ -2741,6 +2772,7 @@ function initVoice() {
       return;
     }
     setStatus('');
+    voiceBaseText = els.input.value.trim();
     try {
       recognition.start();
     } catch {

@@ -4,7 +4,7 @@
     <meta charset="UTF-8" />
     <meta
       name="viewport"
-      content="width=device-width, initial-scale=1.0, viewport-fit=cover, maximum-scale=1"
+      content="width=device-width, initial-scale=1.0, viewport-fit=cover, maximum-scale=1, interactive-widget=resizes-content"
     />
     <meta name="theme-color" content="#2d6a4f" />
     <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -25,6 +25,12 @@
       <header class="header">
         <div class="header-top">
           <h1 id="app-title" class="title">買い物メモ</h1>
+          <div id="list-toolbar" class="list-toolbar">
+            <span id="item-count" class="item-count"></span>
+            <button type="button" id="clear-done-btn" class="clear-done-btn" hidden>
+              完了を消す
+            </button>
+          </div>
           <button
             type="button"
             id="settings-btn"
@@ -33,12 +39,6 @@
             title="設定"
           >
             ⚙️
-          </button>
-        </div>
-        <div id="list-toolbar" class="list-toolbar">
-          <span id="item-count" class="item-count"></span>
-          <button type="button" id="clear-done-btn" class="clear-done-btn" disabled>
-            完了を消す
           </button>
         </div>
         <p id="flyer-subtitle" class="flyer-subtitle" hidden>
@@ -87,24 +87,22 @@
               </div>
               <div class="meta-row">
                 <div class="meta-field">
-                  <label for="qty-input" class="meta-label">数量（任意）</label>
                   <input
                     id="qty-input"
                     type="text"
                     class="meta-input"
-                    placeholder="例: 2個"
+                    placeholder="数量 例: 2個"
                     maxlength="20"
                     aria-label="数量"
                   />
                 </div>
                 <div class="meta-field">
-                  <label for="store-input" class="meta-label">購入先（任意）</label>
                   <input
                     id="store-input"
                     type="text"
                     class="meta-input"
                     list="store-suggestions"
-                    placeholder="例: イオン"
+                    placeholder="購入先（任意）"
                     maxlength="40"
                     aria-label="購入先"
                   />
@@ -291,6 +289,8 @@
           にだけ保存され、サーバーには送られません。
         </p>
 
+        <details id="flyer-settings" class="settings-more">
+        <summary class="settings-more-summary">チラシ用の設定</summary>
         <label for="proxy-url-input" class="settings-label">チラシ画像プロキシ URL</label>
         <input
           id="proxy-url-input"
@@ -313,6 +313,7 @@
         <p class="settings-help">
           店舗ボタンやチラシURLの読み込みに使います。URL は最初から標準のものが入っているので、ふだんはシークレットだけ入れて保存してください（管理者から受け取った値）。URL を空にして保存すると、ブラウザから直接取得します（失敗しやすい）。
         </p>
+        </details>
 
         <div class="settings-actions">
           <button type="button" id="save-key-btn" class="save-key-btn">保存</button>

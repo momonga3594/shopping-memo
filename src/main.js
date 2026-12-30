@@ -134,6 +134,8 @@ let activeTab = loadActiveTab();
 /** List before the last delete / clear-done, while 「元に戻す」 is offered. @type {Item[] | null} */
 let undoSnapshot = null;
 let undoTimer = 0;
+/** Row being edited and its unsaved text. @type {{ id: string, name: string, qty: string, store: string } | null} */
+let editDraft = null;
 
 function loadActiveTab() {
   if (!FLYER_ENABLED) return 'memo';
@@ -361,11 +363,11 @@ function render() {
     els.empty.classList.add('hidden');
     els.count.textContent =
       doneCount > 0
-        ? `残り ${remaining} / 合計 ${items.length}`
+        ? `残り ${remaining}/${items.length}`
         : `${items.length} 件`;
   }
 
-  els.clearDone.disabled = doneCount === 0;
+  els.clearDone.hidden = doneCount === 0;
   refreshStoreSuggestions();
 
   const groups = groupItemsByStore(items);
@@ -385,7 +387,9 @@ function render() {
     // Remaining items first, done items sink to the bottom of their group (stable order).
     const ordered = [...group.items.filter((i) => !i.done), ...group.items.filter((i) => i.done)];
     for (const item of ordered) {
-      els.list.appendChild(createItemElement(item));
+      els.list.appendChild(
+        editDraft?.id === item.id ? createEditElement(item) : createItemElement(item),
+      );
     }
   }
 }
@@ -408,8 +412,7 @@ function createItemElement(item) {
   const body = document.createElement('div');
   body.className = 'item-body';
   // Tapping the name area also toggles (the round button stays for screen readers).
-  body.addEventListener('click', (e) => {
-    if (li.querySelector('.store-edit') || e.target.closest('input, button')) return;
+  body.addEventListener('click', () => {
     toggleItem(item.id);
   });
   const name = document.createElement('span');
@@ -423,99 +426,109 @@ function createItemElement(item) {
     body.appendChild(qty);
   }
 
-  // The group header already shows the store, so the row only has a compact pin button.
-  const storeBtn = document.createElement('button');
-  storeBtn.type = 'button';
-  storeBtn.className = `item-store${item.store ? '' : ' unset'}`;
-  storeBtn.textContent = '📍';
-  storeBtn.title = item.store ? `購入先: ${item.store}（タップで変更）` : '購入先を設定';
-  storeBtn.setAttribute(
-    'aria-label',
-    item.store
-      ? `${item.name}の購入先（${item.store}）。タップして変更`
-      : `${item.name}の購入先を設定`,
-  );
-  storeBtn.addEventListener('click', (e) => {
-    e.stopPropagation();
-    beginStoreEdit(li, item);
-  });
+  const edit = document.createElement('button');
+  edit.type = 'button';
+  edit.className = 'edit-btn';
+  edit.textContent = '⋯';
+  edit.setAttribute('aria-label', `${item.name}を編集・削除`);
+  edit.addEventListener('click', () => beginEdit(item));
 
-  const del = document.createElement('button');
-  del.type = 'button';
-  del.className = 'delete-btn';
-  del.setAttribute('aria-label', `${item.name}を削除`);
-  del.textContent = '×';
-  del.addEventListener('click', () => deleteItem(item.id));
-
-  li.append(toggle, body, storeBtn, del);
+  li.append(toggle, body, edit);
   return li;
 }
 
-/** Inline edit for an item's store (mobile-friendly). */
-function beginStoreEdit(li, item) {
-  const existing = li.querySelector('.store-edit');
-  if (existing) {
-    existing.querySelector('input')?.focus();
-    return;
-  }
+/* ---------- Row editor (name / qty / store / delete) ---------- */
 
-  const body = li.querySelector('.item-body');
-  const storeBtn = li.querySelector('.item-store');
-  if (!body || !storeBtn) return;
+/** Open the editor in place of the row. Not focused, so 削除 does not raise the keyboard. */
+function beginEdit(item) {
+  editDraft = { id: item.id, name: item.name, qty: item.qty, store: item.store };
+  render();
+  els.list.querySelector('.item-edit')?.scrollIntoView({ block: 'nearest' });
+}
 
-  storeBtn.hidden = true;
+/** Inputs write to editDraft, so a re-render (another row toggled, AI add) keeps them. */
+function createEditElement(item) {
+  const li = document.createElement('li');
+  li.className = 'item-edit';
+  li.dataset.id = item.id;
+  const form = document.createElement('form');
+  form.className = 'edit-form';
+  form.autocomplete = 'off';
 
-  const wrap = document.createElement('div');
-  wrap.className = 'store-edit';
-
-  const input = document.createElement('input');
-  input.type = 'text';
-  input.className = 'store-edit-input';
-  input.value = item.store || '';
-  input.placeholder = '購入先（空で未設定）';
-  input.maxLength = 40;
-  input.setAttribute('list', 'store-suggestions');
-  input.setAttribute('aria-label', `${item.name}の購入先`);
-
-  const saveBtn = document.createElement('button');
-  saveBtn.type = 'button';
-  saveBtn.className = 'store-edit-save';
-  saveBtn.textContent = '保存';
-
-  wrap.append(input, saveBtn);
-  body.appendChild(wrap);
-  input.focus();
-  input.select();
-
-  let finished = false;
-  const finish = (commit) => {
-    if (finished) return;
-    finished = true;
-    if (commit) {
-      updateItemStore(item.id, input.value);
-    } else {
-      render();
-    }
+  const field = (key, label, placeholder, maxLength) => {
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = `meta-input edit-${key}`;
+    input.value = editDraft[key];
+    input.placeholder = placeholder;
+    input.maxLength = maxLength;
+    input.setAttribute('aria-label', label);
+    input.addEventListener('input', () => {
+      editDraft[key] = input.value;
+    });
+    return input;
   };
+  const name = field('name', '品名', '品名', 500);
+  const qty = field('qty', '数量', '数量 例: 2個', 20);
+  const store = field('store', '購入先', '購入先（空で未設定）', 40);
+  store.setAttribute('list', 'store-suggestions');
+  const meta = document.createElement('div');
+  meta.className = 'edit-row';
+  meta.append(qty, store);
 
-  saveBtn.addEventListener('click', () => finish(true));
-  input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') {
-      e.preventDefault();
-      finish(true);
-    } else if (e.key === 'Escape') {
-      e.preventDefault();
-      finish(false);
-    }
+  const error = document.createElement('p');
+  error.className = 'edit-error';
+  error.setAttribute('role', 'alert');
+
+  const button = (type, cls, text, onClick) => {
+    const b = document.createElement('button');
+    b.type = type;
+    b.className = `edit-action ${cls}`;
+    b.textContent = text;
+    if (onClick) b.addEventListener('click', onClick);
+    return b;
+  };
+  const actions = document.createElement('div');
+  actions.className = 'edit-row';
+  actions.append(
+    button('button', 'edit-delete', '削除', () => {
+      editDraft = null;
+      deleteItem(item.id);
+    }),
+    button('button', 'edit-cancel', 'やめる', closeEdit),
+    button('submit', 'edit-save', '保存'),
+  );
+
+  form.addEventListener('submit', (e) => {
+    e.preventDefault();
+    error.textContent = saveEdit(item);
   });
-  input.addEventListener('blur', () => {
-    // Allow save button click to fire first
-    setTimeout(() => {
-      if (!finished && !wrap.contains(document.activeElement)) {
-        finish(true);
-      }
-    }, 120);
+  form.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') closeEdit();
   });
+  form.append(name, meta, error, actions);
+  li.append(form);
+  return li;
+}
+
+function closeEdit() {
+  editDraft = null;
+  render();
+}
+
+/** @returns {string} message when it cannot be saved, '' when saved */
+function saveEdit(item) {
+  const name = editDraft.name.trim();
+  const store = normalizeStore(editDraft.store);
+  if (!name) return '品名を入れてください';
+  const moved = name.toLowerCase() !== item.name.toLowerCase() || store !== (item.store || '');
+  if (!item.done && moved && hasOpenItem(name, store)) return `「${name}」はもうリストにあります`;
+  item.name = name;
+  item.qty = editDraft.qty.trim();
+  item.store = store;
+  saveItems();
+  closeEdit();
+  return '';
 }
 
 /** An unchecked item with the same name (case-insensitive) and store is already listed. */
@@ -573,14 +586,6 @@ function addItemsFromAi(extracted) {
     render();
   }
   return added.length;
-}
-
-function updateItemStore(id, store) {
-  const item = items.find((i) => i.id === id);
-  if (!item) return;
-  item.store = normalizeStore(store);
-  saveItems();
-  render();
 }
 
 function toggleItem(id) {
@@ -670,6 +675,9 @@ function updateComposer() {
   const focused = composerEl.contains(document.activeElement);
   const expanded = focused || Boolean(els.input.value.trim()) || aiBusy || listening;
   composerEl.classList.toggle('expanded', expanded);
+  // One line to start with; grows with the text up to the CSS max-height.
+  els.input.style.height = 'auto';
+  els.input.style.height = expanded ? `${els.input.scrollHeight + 4}px` : '';
   const store = normalizeStore(els.store.value);
   // The store field is kept between adds, so say so while it is hidden.
   composerStoreHint.textContent = store ? `📍 次の追加は「${store}」に入ります` : '';
@@ -726,6 +734,7 @@ els.form.addEventListener('submit', (e) => {
   els.qty.value = '';
   // Keep store value for consecutive adds to the same destination
   els.input.focus();
+  updateComposer();
 });
 
 els.clearDone.addEventListener('click', () => {
@@ -734,16 +743,20 @@ els.clearDone.addEventListener('click', () => {
 
 /* ---------- Settings ---------- */
 
+const flyerSettings = document.getElementById('flyer-settings');
+// Folded while the flyer feature is off, so 保存 fits on one screen.
+flyerSettings.open = FLYER_ENABLED;
+
 function openSettings() {
   els.apiKeyInput.value = getApiKey();
   els.proxyUrlInput.value = getFlyerProxyUrl();
   els.proxySecretInput.value = getFlyerProxySecret();
   const parts = [];
   parts.push(getApiKey() ? 'APIキー設定済' : 'APIキー未設定');
-  parts.push(getFlyerProxyUrl() ? 'プロキシ設定済' : 'プロキシ未設定');
+  if (FLYER_ENABLED) parts.push(getFlyerProxyUrl() ? 'プロキシ設定済' : 'プロキシ未設定');
   setSettingsStatus(parts.join(' / '));
+  // Focus stays on the × button: focusing the key field would raise the phone keyboard.
   els.settingsDialog.showModal();
-  els.apiKeyInput.focus();
 }
 
 els.settingsBtn.addEventListener('click', openSettings);
@@ -758,10 +771,12 @@ els.saveKeyBtn.addEventListener('click', () => {
     try {
       proxyUrl = new URL(proxyRaw);
     } catch {
+      flyerSettings.open = true;
       setSettingsStatus('プロキシURLの形式が正しくありません', true);
       return;
     }
     if (proxyUrl.protocol !== 'http:' && proxyUrl.protocol !== 'https:') {
+      flyerSettings.open = true;
       setSettingsStatus('プロキシURLは http または https にしてください', true);
       return;
     }
@@ -781,7 +796,7 @@ els.saveKeyBtn.addEventListener('click', () => {
 
   const parts = [];
   parts.push(getApiKey() ? 'APIキー保存済' : 'APIキー未設定');
-  parts.push(getFlyerProxyUrl() ? 'プロキシ保存済' : 'プロキシ未設定');
+  if (FLYER_ENABLED) parts.push(getFlyerProxyUrl() ? 'プロキシ保存済' : 'プロキシ未設定');
   setSettingsStatus(parts.join(' / '));
 });
 
